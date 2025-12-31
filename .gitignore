@@ -1,0 +1,18 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Environment variables
+.env
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# Chroma DB
+chroma_db/
+
+# OS
+.DS_Store
