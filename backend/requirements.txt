@@ -10,3 +10,6 @@ torch
 pypdf
 python-multipart
 python-dotenv
+pdf2image 
+pytesseract 
+pillow

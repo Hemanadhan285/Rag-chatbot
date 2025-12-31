@@ -11,71 +11,153 @@ from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, pipeline
 
 load_dotenv()
 
+# =====================
+# ENV CONFIG
+# =====================
 CHROMA_PATH = os.getenv("CHROMA_PATH")
 EMBED_MODEL = os.getenv("EMBED_MODEL")
 LLM_MODEL = os.getenv("LLM_MODEL")
 
-vector_db = None
-llm = None
+# =====================
+# EMBEDDINGS (LOAD ONCE)
+# =====================
+embeddings = HuggingFaceEmbeddings(model_name=EMBED_MODEL)
+
+# =====================
+# VECTOR DB (PERSISTENT)
+# =====================
+vector_db = Chroma(
+    persist_directory=CHROMA_PATH,
+    embedding_function=embeddings
+)
+
+# =====================
+# LLM (LOAD ONCE)
+# =====================
+tokenizer = AutoTokenizer.from_pretrained(LLM_MODEL)
+model = AutoModelForSeq2SeqLM.from_pretrained(LLM_MODEL)
+
+pipe = pipeline(
+    "text2text-generation",
+    model=model,
+    tokenizer=tokenizer,
+    max_new_tokens=200,
+    temperature=0.3
+)
+
+llm = HuggingFacePipeline(pipeline=pipe)
 
 
-def initialize_llm():
-    global llm
-    if llm is None:
-        tokenizer = AutoTokenizer.from_pretrained(LLM_MODEL)
-        model = AutoModelForSeq2SeqLM.from_pretrained(LLM_MODEL)
-
-        pipe = pipeline(
-            "text2text-generation",
-            model=model,
-            tokenizer=tokenizer,
-            max_new_tokens=256
-        )
-
-        llm = HuggingFacePipeline(pipeline=pipe)
-
-
+# =====================
+# PDF INGESTION
+# =====================
 def load_pdf(pdf_path: str):
-    global vector_db
-
     loader = PyPDFLoader(pdf_path)
     documents = loader.load()
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=800,
-        chunk_overlap=100
+        chunk_size=600,
+        chunk_overlap=150
     )
+
     chunks = splitter.split_documents(documents)
+    vector_db.add_documents(chunks)
 
-    embeddings = HuggingFaceEmbeddings(model_name=EMBED_MODEL)
 
-    vector_db = Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
-        persist_directory=CHROMA_PATH
+# =====================
+# CLEAN + DEDUPLICATE CONTEXT
+# =====================
+def _deduplicate_chunks(docs):
+    seen = set()
+    unique = []
+
+    for doc in docs:
+        text = doc.page_content.strip()
+        key = text[:120]  # fingerprint
+        if key not in seen:
+            seen.add(key)
+            unique.append(text)
+
+    return unique
+
+
+# =====================
+# POST-PROCESS ANSWER
+# =====================
+def _clean_answer(text: str) -> str:
+    text = text.replace("\n", " ").strip()
+    words = text.split()
+
+    # Remove character-level repetition
+    cleaned_words = []
+    for w in words:
+        if len(cleaned_words) == 0 or w != cleaned_words[-1]:
+            cleaned_words.append(w)
+
+    result = " ".join(cleaned_words)
+
+    # Hard stop if model starts looping
+    return result[:800]
+
+
+# =====================
+# QUESTION ANSWERING
+# =====================
+def ask_question(question: str):
+    # Better retrieval (diversity + relevance)
+    docs = vector_db.max_marginal_relevance_search(
+        question,
+        k=3,
+        fetch_k=12
     )
 
-    vector_db.persist()
-    initialize_llm()
+    if not docs:
+        return {
+            "answer": "I don't know.",
+            "sources": []
+        }
 
+    unique_chunks = _deduplicate_chunks(docs)
 
-def ask_question(question: str) -> str:
-    if vector_db is None:
-        return "Please upload a PDF first."
+    if not unique_chunks:
+        return {
+            "answer": "I don't know.",
+            "sources": []
+        }
 
-    docs = vector_db.similarity_search(question, k=3)
-    context = "\n\n".join(doc.page_content for doc in docs)
+    context = "\n\n".join(unique_chunks)
+
+    sources = sorted({
+        f"Page {doc.metadata.get('page', 0) + 1}"
+        for doc in docs
+    })
 
     prompt = f"""
-Answer the question using ONLY the context below.
-If the answer is not in the context, say "I don't know".
+You are a document-based assistant.
+
+STRICT RULES:
+- DO NOT copy sentences verbatim
+- Summarize and rewrite in your own words
+- Remove repetition
+- Use ONLY the context
+- If the answer is missing, say "I don't know"
 
 Context:
 {context}
 
 Question:
 {question}
+
+Answer (concise, rewritten, no repetition):
 """
 
     response = llm.invoke(prompt)
-    return response
+    response = _clean_answer(response)
+
+    if len(response) < 10:
+        response = "I don't know."
+
+    return {
+        "answer": response,
+        "sources": sources
+    }

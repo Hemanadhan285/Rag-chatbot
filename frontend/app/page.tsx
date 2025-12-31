@@ -34,10 +34,14 @@ export default function Home() {
       const data = await response.json();
 
       const botMessage: Message = {
-        role: "bot",
-        content: data.answer,
-        sources: data.sources,
-      };
+      role: "bot",
+      content:
+        typeof data.answer === "string"
+          ? data.answer
+          : data.answer?.answer || "I don't know.",
+      sources:
+        data.sources || data.answer?.sources || [],
+    };
 
       setMessages((prev) => [...prev, botMessage]);
     } catch (error) {
